@@ -182,6 +182,11 @@ def _where(state: AgentState) -> str:
     return " ".join(p for p in parts if p)
 
 
+def where_label(state: AgentState) -> str:
+    """방금 접수한 건의 위치 문구 (별건 필터 비교용)."""
+    return _where(state)
+
+
 def _confirm_text(state: AgentState) -> str:
     where = _where(state)
     prefix = f"{where}에서 " if where else ""
@@ -299,14 +304,18 @@ def _bigrams(text: str) -> set[str]:
 
 
 def clean_pending_issues(
-    pending: Sequence[str], problem: str, user_texts: Sequence[str], photo_note: str = ""
+    pending: Sequence[str], problem: str, user_texts: Sequence[str], photo_note: str = "", location: str = ""
 ) -> list[str]:
     """접수 뒤 "따로 접수할 별건"으로 안내할 목록에서 진짜 별건만 남긴다.
 
     사진을 받은 턴에 AI가 사진 설명이나 방금 접수한 문제를 별건처럼 적거나, 내부 키·JSON 조각이 섞여 나올 때가 있어
     (시연 접수 중 확인) 그런 항목은 버린다: JSON 기호·사진 설명 말투·영문 키 모양·방금 접수한 내용과 비슷한 문장.
+
+    비교 대상은 '방금 접수한 건'(문제 요약·사진 설명·위치)뿐이다. 학생이 한 말 전체와 비교하면, 별건은 원래
+    학생이 같은 메시지에서 말한 것이라 거의 항상 걸러진다("정수기 고장, 그리고 북악관 엘리베이터도…" → 별건 사라짐).
+    학생 말은 문제 요약이 비었을 때만 대신 쓴다.
     """
-    refs = [problem, photo_note, *user_texts]
+    refs = [problem, photo_note, location] if problem and problem.strip() else [photo_note, location, *user_texts]
     ref_sets = [_bigrams(r) for r in refs if r and r.strip()]
     kept: list[str] = []
     for raw in pending:

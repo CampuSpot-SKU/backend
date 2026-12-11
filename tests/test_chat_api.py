@@ -26,7 +26,14 @@ from app.db.session import get_engine, get_sessionmaker
 from app.main import app
 from app.models import Building, ChatMessage, Report, ReportStatusHistory
 from app.models.enums import ReportStatus
-from app.routers.chat import get_agent, get_answerer, get_intent_classifier, get_judger, get_phraser
+from app.routers.chat import (
+    get_agent,
+    get_answerer,
+    get_intent_classifier,
+    get_judger,
+    get_phraser,
+    get_stream_answerer,
+)
 from app.services.ai_client import (
     AgentState,
     AgentTurn,
@@ -125,6 +132,7 @@ def client() -> Iterator[TestClient]:
     app.dependency_overrides[get_intent_classifier] = lambda: fake_classifier
     app.dependency_overrides[get_judger] = lambda: fake_judger
     app.dependency_overrides[get_answerer] = lambda: fake_answerer
+    app.dependency_overrides[get_stream_answerer] = lambda: None  # 기본은 완성 답변 경로. 스트리밍은 개별 테스트에서
     # 모든 접수 테스트가 사진 붙이기 경로를 지나가므로 진짜 저장소 대신 가짜를 먼저 끼운다 (1-10)
     app.dependency_overrides[get_photo_storage] = lambda: FAKE_STORAGE
     with TestClient(app) as c:
@@ -1138,6 +1146,62 @@ def test_inquiry_answer_streams_sources_and_saves_them(client: TestClient) -> No
     }
     user, bot = saved_messages(sid)
     assert bot.content == ANSWER.answer and bot.sources == events[-1]["sources"] and user.sources is None
+
+
+# ── 행정 문의 실시간 스트리밍 (1-22b) ─────────────────────────────────────────
+def _with_streamer(streamer: Any) -> None:
+    app.dependency_overrides[get_stream_answerer] = lambda: streamer
+
+
+def test_inquiry_streams_ai_deltas_and_saves_full_answer(client: TestClient) -> None:
+    def fake_stream(question: str) -> Iterator[dict[str, Any]]:
+        yield {"delta": "학칙 제29조에 "}
+        yield {"delta": "따르면 "}
+        yield {"delta": "휴학은 미리 신청해요."}
+        yield {"done": True, "sources": [{"title": "학칙 제29조(휴학)", "article_no": "제29조", "url": None, "as_of": None}]}
+
+    _with_streamer(fake_stream)
+    try:
+        sid = new_session(client)
+        res = send(client, sid, "휴학 신청 어떻게 해요?")
+    finally:
+        _with_streamer(None)
+    events = sse_events(res)
+    assert [e["delta"] for e in events if "delta" in e] == ["학칙 제29조에 ", "따르면 ", "휴학은 미리 신청해요."]
+    assert events[-1]["done"] is True and events[-1]["sources"][0]["article_no"] == "제29조"
+    user, bot = saved_messages(sid)
+    assert bot.content == "학칙 제29조에 따르면 휴학은 미리 신청해요." and bot.sources == events[-1]["sources"]
+    assert user.intent is not None and user.intent.value == bot.intent.value  # 둘 다 행정문의
+
+
+def test_inquiry_stream_failure_before_first_delta_falls_back(client: TestClient) -> None:
+    def broken_stream(question: str) -> Iterator[dict[str, Any]]:
+        raise AiServiceError("stream down")
+
+    _with_streamer(broken_stream)
+    try:
+        sid = new_session(client)
+        res = send(client, sid, "휴학 신청 어떻게 해요?")
+    finally:
+        _with_streamer(None)
+    assert sse_text(res) == ANSWER.answer  # 완성 답변 경로로 대체
+    assert saved_messages(sid)[-1].content == ANSWER.answer
+
+
+def test_inquiry_stream_cut_midway_adds_note_without_sources(client: TestClient) -> None:
+    def cut_stream(question: str) -> Iterator[dict[str, Any]]:
+        yield {"delta": "학칙에 따르면"}
+
+    _with_streamer(cut_stream)
+    try:
+        sid = new_session(client)
+        res = send(client, sid, "휴학 신청 어떻게 해요?")
+    finally:
+        _with_streamer(None)
+    events = sse_events(res)
+    assert sse_text(res).startswith("학칙에 따르면") and "끊겼" in sse_text(res)
+    assert events[-1] == {"done": True, "sources": []}
+    assert "끊겼" in saved_messages(sid)[-1].content
 
 
 def test_inquiry_ai_failure_returns_503_without_bot_message(client: TestClient) -> None:

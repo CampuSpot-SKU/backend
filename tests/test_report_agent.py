@@ -199,3 +199,17 @@ def test_clean_pending_issues_keeps_a_real_separate_issue() -> None:
         ["화장실 변기가 막혔어요", "정수기 고장", "정수기 고장"], "정수기가 고장났어요 2층", ["정수기가 고장났어요"], ""
     )
     assert out == ["화장실 변기가 막혔어요"]
+
+
+def test_clean_pending_issues_keeps_issue_mentioned_in_same_message() -> None:
+    """별건은 학생이 같은 메시지에서 말한 것이므로, 학생 말과 겹친다는 이유로 버리면 안 된다 (11/1 회귀)."""
+    from app.services.report_agent import clean_pending_issues
+
+    out = clean_pending_issues(
+        ["북악관 엘리베이터", "청운관 3층 정수기"],
+        "정수기가 고장났어요",
+        ["청운관 3층 정수기 고장, 그리고 북악관 엘리베이터도 이상해요"],
+        "",
+        "청운관 3층 정수기",
+    )
+    assert out == ["북악관 엘리베이터"]

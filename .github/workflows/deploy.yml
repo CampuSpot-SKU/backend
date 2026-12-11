@@ -29,6 +29,22 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    # DB 통합테스트용 임시 Postgres(pgvector). 이게 없으면 DB 테스트 160개가 skip돼 11/1 별건 안내 회귀가 그대로 배포됐다
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cs_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cs_test
     steps:
       - uses: actions/checkout@v5
         with:
@@ -55,8 +71,12 @@ jobs:
       - name: Type check (mypy)
         run: mypy app
 
+      - name: Migrate test DB (alembic upgrade head)
+        # 위 services의 임시 DB에만 적용 (운영 DB 아님)
+        run: DATABASE_URL="$TEST_DATABASE_URL" alembic upgrade head
+
       - name: Unit tests (pytest)
-        # DB가 필요한 테스트는 TEST_DATABASE_URL이 없으면 skip (운영 DB로는 절대 돌리지 않음)
+        # TEST_DATABASE_URL = CI 임시 DB. 운영 DB로는 절대 돌리지 않음
         run: pytest tests/ -v
 
   build:

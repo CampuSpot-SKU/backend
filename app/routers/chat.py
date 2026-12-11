@@ -28,6 +28,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db.session import get_db
 from app.models.chat import ChatMessage, ChatSession
 from app.models.enums import ChatIntent, ChatRole
@@ -65,6 +66,7 @@ from app.services.ai_client import (
     classify_intent,
     judge_report,
     rag_answer,
+    rag_answer_stream,
     report_turn,
     say_text,
 )
@@ -128,6 +130,8 @@ Phrase = Callable[[str, str, list[str]], str]
 Agent = ra.Agent  # 대화 맥락을 미리 채운 형태
 # 질문 → 근거 기반 답변 + sources (1-4c). 실패하면 AiServiceError
 Answerer = Callable[[str], RagAnswer]
+# 질문 → 실시간 답변 이벤트(1-22b). 첫 글자 전 실패는 AiServiceError → Answerer로 대체
+StreamAnswerer = Callable[[str], Iterator[dict[str, object]]]
 Judge = Callable[[ReportSlots, str], ReportSlots]  # 규칙으로 뽑은 슬롯 → AI 판정을 반영한 슬롯
 # 접수된 신고 id → 대기 사진을 옮긴 저장소 경로(사진 없음·저장소 실패면 None) — 작업 1-10
 AttachPhoto = Callable[[uuid.UUID], str | None]
@@ -155,6 +159,11 @@ def get_answerer() -> Answerer:
     return rag_answer
 
 
+def get_stream_answerer() -> StreamAnswerer | None:
+    """행정 문의 실시간 스트리밍(1-22b). ai 주소가 없으면(테스트 등) None → 완성 답변 경로만 씀."""
+    return rag_answer_stream if get_settings().ai_service_url else None
+
+
 def get_agent() -> Agent:
     """신고 대화 에이전트(ai /report/turn). 테스트에서 가짜로 바꿔 끼우기 위한 의존성."""
     return report_turn
@@ -167,6 +176,7 @@ PhraserDep = Annotated[Phraser, Depends(get_phraser)]
 JudgerDep = Annotated[Judger, Depends(get_judger)]
 AgentDep = Annotated[Agent, Depends(get_agent)]
 AnswererDep = Annotated[Answerer, Depends(get_answerer)]
+StreamAnswererDep = Annotated[StreamAnswerer | None, Depends(get_stream_answerer)]
 PhotoStorageDep = Annotated[PhotoStorage, Depends(get_photo_storage)]
 
 
@@ -261,6 +271,7 @@ def send_message(
     agent: AgentDep,
     photos: PhotoStorageDep,
     answerer: AnswererDep,
+    streamer: StreamAnswererDep,
 ) -> ChatReply | StreamingResponse:
     if db.get(ChatSession, session_id) is None:
         raise HTTPException(status_code=404, detail="대화 세션을 찾을 수 없어요.")
@@ -320,7 +331,7 @@ def send_message(
 
     # 신고 흐름에서 빠져나와 안내만 받기 — 버튼 또는 글자
     if action == "switch_to_inquiry" or (draft.in_progress and wants_inquiry(text)):
-        return _switch_to_inquiry(db, session_id, user_msg, draft, answerer)
+        return _switch_to_inquiry(db, session_id, user_msg, draft, answerer, streamer)
 
     # 사진이 함께 온 턴(10/30): 에이전트가 사진을 직접 보고 답함. 사진만 보낸 경우(자리표시 문구)는 의도분류를 건너뜀
     in_agent_flow = draft.in_progress and draft.last_kind == ra.AGENT_KIND
@@ -449,7 +460,7 @@ def send_message(
         return Unclear(clarifying_question=question)
 
     if result.intent == "inquiry":
-        return _inquiry_reply(db, session_id, user_msg, _inquiry_question(history, text), answerer)
+        return _inquiry_reply(db, session_id, user_msg, _inquiry_question(history, text), answerer, streamer)
 
     # 3) 신고 — 에이전트가 먼저 걸러내고(말이 안 되거나 확인이 필요하면 확인 질문부터) 필요한 것만 묻는다.
     #    바로 앞이 에이전트의 거절이었는데 학생이 다시 말하면 그 대화를 이어서 본다 (멀쩡한 신고를 막지 않음)
@@ -601,7 +612,9 @@ def _create_from_agent(
     judged_text = "\n".join([state.problem, *user_texts]) if state.problem else "\n".join(user_texts)
     slots = judge(slots, judged_text)
     extra = ""
-    pending = ra.clean_pending_issues(state.pending_issues, state.problem, user_texts, state.photo_note)[:3]
+    pending = ra.clean_pending_issues(
+        state.pending_issues, state.problem, user_texts, state.photo_note, ra.where_label(state)
+    )[:3]
     if pending:
         names = ", ".join(f"'{p}'" for p in pending)
         extra = f" 말씀하신 {names} 건도 따로 접수하시려면 아래 버튼을 눌러 주세요."
@@ -621,13 +634,31 @@ def _just_reported(history: list[ChatMessage]) -> bool:
 
 
 def _inquiry_reply(
-    db: Session, session_id: uuid.UUID, user_msg: ChatMessage, question: str, answerer: Answerer
+    db: Session,
+    session_id: uuid.UUID,
+    user_msg: ChatMessage,
+    question: str,
+    answerer: Answerer,
+    streamer: StreamAnswerer | None = None,
 ) -> StreamingResponse:
     """행정 문의 — 학칙·안내·공지를 근거로 답하고 근거(sources)를 함께 저장·전달 (1-4c, 명세 5-1).
 
     intent=행정문의로 저장하면 collect_draft가 신고 흐름 끝으로 봄. 답변을 못 만들면 의도는 저장하지 않고
     (신고 흐름을 그대로 둠) 503 — 학생이 같은 버튼·질문을 다시 보낼 수 있다.
     """
+    if streamer is not None:
+        try:
+            events = streamer(question)
+        except AiServiceError:
+            events = None  # 첫 글자 전 실패 — 아래 완성 답변 경로로 대체 (ai_client가 Sentry 보고)
+        if events is not None:
+            user_msg.intent = ChatIntent.INQUIRY
+            db.commit()
+            return StreamingResponse(
+                _relay_inquiry(db, session_id, user_msg, events),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
     try:
         result = answerer(question)
     except AiServiceError as e:
@@ -642,6 +673,41 @@ def _inquiry_reply(
     reply.sources = sources
     db.commit()
     return StreamingResponse(_sse_once(result.answer, sources), media_type="text/event-stream")
+
+
+def _relay_inquiry(
+    db: Session, session_id: uuid.UUID, user_msg: ChatMessage, events: Iterator[dict[str, object]]
+) -> Iterator[str]:
+    """ai 실시간 답변을 글자 그대로 학생 화면에 넘기고(1-22b), 끝나면 완성 답변·근거를 대화 기록에 저장한다.
+
+    ai가 done 없이 끊기면(글자를 보낸 뒤) 안내 한 줄을 붙이고 근거 없이 마무리한다 — 이미 보낸 글자는 되돌릴 수 없음.
+    """
+    text = ""
+    sources: list[dict[str, object]] = []
+    finished = False
+    for event in events:
+        delta = event.get("delta")
+        if isinstance(delta, str) and delta:
+            text += delta
+            yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+        if event.get("done"):
+            raw = event.get("sources")
+            sources = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+            finished = True
+            break
+    if not finished:
+        tail = STREAM_CUT_NOTE if text else STREAM_EMPTY_NOTE
+        text += tail
+        yield f"data: {json.dumps({'delta': tail}, ensure_ascii=False)}\n\n"
+    reply = _add_message(db, session_id, ChatRole.ASSISTANT, text, _after(user_msg))
+    reply.intent = ChatIntent.INQUIRY
+    reply.sources = sources
+    db.commit()
+    yield f"data: {json.dumps({'done': True, 'sources': sources}, ensure_ascii=False)}\n\n"
+
+
+STREAM_CUT_NOTE = "\n\n(답변이 중간에 끊겼어요. 다시 물어봐 주세요.)"
+STREAM_EMPTY_NOTE = "답변을 만들지 못했어요. 잠시 후 다시 물어봐 주세요."
 
 
 def _inquiry_question(history: list[ChatMessage], text: str) -> str:
@@ -662,11 +728,16 @@ def _inquiry_question(history: list[ChatMessage], text: str) -> str:
 
 
 def _switch_to_inquiry(
-    db: Session, session_id: uuid.UUID, user_msg: ChatMessage, draft: Draft, answerer: Answerer
+    db: Session,
+    session_id: uuid.UUID,
+    user_msg: ChatMessage,
+    draft: Draft,
+    answerer: Answerer,
+    streamer: StreamAnswerer | None = None,
 ) -> StreamingResponse:
     """[안내만 받을래요] — 신고 흐름을 끝내고 첫 발화(`draft.user_texts[0]`, 없으면 이번 메시지)를 행정문의로 답변."""
     question = draft.user_texts[0] if draft.user_texts else user_msg.content
-    return _inquiry_reply(db, session_id, user_msg, question, answerer)
+    return _inquiry_reply(db, session_id, user_msg, question, answerer, streamer)
 
 
 def _slots_filled(slots: ReportSlots, description: str | None) -> SlotsFilled:
@@ -875,7 +946,7 @@ def _after(msg: ChatMessage) -> datetime:
 
 
 def _sse_once(text: str, sources: list[dict[str, object]] | None = None) -> Iterator[str]:
-    """답변 전체를 delta 한 번 + done 이벤트로 보냄 (ai 쪽 실시간 스트리밍은 3순위 1-22).
+    """답변 전체를 delta 한 번 + done 이벤트로 보냄. 행정 문의 답변만 `_relay_inquiry`로 실시간 스트리밍(1-22b).
 
     `sources`는 행정 문의 답변(근거 칩 대상)일 때만 넣는다 — 근거가 없으면 빈 목록, 인사·잡담·거절 같은
     문의가 아닌 답변은 키 자체를 생략해서 화면이 "학교 공식 확인이 필요해요" 배지를 붙이지 않게 한다 (10/30 수정).

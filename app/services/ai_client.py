@@ -5,8 +5,10 @@
 - 실패하면 AiServiceError → 라우터가 503 "잠시 후 다시 시도해주세요"로 응답 (명세서 11장).
 """
 import base64
+import json
 import logging
-from typing import Literal
+from collections.abc import Iterator
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -261,3 +263,47 @@ def rag_answer(question: str) -> RagAnswer:
         logger.warning("ai rag answer 실패: %s", e)
         report_ai_failure("rag_answer", e)
         raise AiServiceError(str(e)) from e
+
+
+def _sse_events(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        if line.startswith("data:"):
+            yield json.loads(line[5:].strip())
+
+
+def rag_answer_stream(question: str) -> Iterator[dict[str, Any]]:
+    """ai `POST /api/v1/rag/answer/stream`(1-22) 이벤트를 그대로 넘긴다: `{"delta"}` 여러 번 → `{"done", "sources"}`.
+
+    첫 글자 전 실패(연결·HTTP 오류, `{"error": true}`)는 여기서 AiServiceError로 올려, 호출한 쪽이 `/rag/answer`로
+    대체하게 한다. 글자를 보낸 뒤 끊기면 done 없이 끝난다(호출한 쪽이 마무리).
+    """
+    url = _endpoint("/rag/answer/stream")
+    headers = {"X-Internal-Secret": get_settings().ai_service_secret}
+    client = httpx.Client(timeout=RAG_TIMEOUT_SECONDS)
+    stream = client.stream("POST", url, json={"question": mask_pii(question)[:1000]}, headers=headers)
+    try:
+        res = stream.__enter__()
+        res.raise_for_status()
+        events = _sse_events(res.iter_lines())
+        first = next(events, None)
+        if first is None or first.get("error"):
+            raise AiServiceError("스트리밍 첫 글자 전 실패")
+    except (httpx.HTTPError, ValueError, AiServiceError) as e:
+        stream.__exit__(None, None, None)
+        client.close()
+        logger.warning("ai rag stream 실패(대체 경로로): %s", e)
+        report_ai_failure("rag_answer_stream", e)
+        raise AiServiceError(str(e)) from e
+
+    def relay() -> Iterator[dict[str, Any]]:
+        try:
+            yield first
+            yield from events
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning("ai rag stream 중간 끊김: %s", e)
+            report_ai_failure("rag_answer_stream", e)
+        finally:
+            stream.__exit__(None, None, None)
+            client.close()
+
+    return relay()

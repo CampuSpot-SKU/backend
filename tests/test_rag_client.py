@@ -57,3 +57,33 @@ def test_sse_done_event_carries_sources() -> None:
     # 인사·잡담처럼 문의가 아닌 답변은 sources 키를 생략 (10/30 chat.py 변경 — 화면이 "학교 공식 확인" 배지를 붙이지 않게)
     assert json.loads(list(_sse_once("인사"))[1][6:]) == {"done": True}
     assert json.loads(list(_sse_once("답", []))[1][6:]) == {"done": True, "sources": []}  # 근거 없는 문의 답변은 빈 목록
+
+
+# ── 실시간 스트리밍 클라이언트 (1-22b) ─────────────────────────────────────────
+def _mock_stream_client(monkeypatch: pytest.MonkeyPatch, body: str, status: int = 200) -> dict[str, Any]:
+    sent: dict[str, Any] = {}
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.update(url=str(request.url), body=json.loads(request.content))
+        return httpx.Response(status, text=body, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(ai_client.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+    return sent
+
+
+def test_rag_answer_stream_relays_events_and_masks_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = 'data: {"delta": "가"}\n\ndata: {"delta": "나"}\n\ndata: {"done": true, "sources": []}\n\n'
+    sent = _mock_stream_client(monkeypatch, body)
+    events = list(ai_client.rag_answer_stream("제 학번은 20201234 휴학은요?"))
+    assert events == [{"delta": "가"}, {"delta": "나"}, {"done": True, "sources": []}]
+    assert sent["url"] == "http://ai/api/v1/rag/answer/stream" and "20201234" not in sent["body"]["question"]
+
+
+@pytest.mark.parametrize(("body", "status"), [('data: {"error": true}\n\n', 200), ("", 503)])
+def test_rag_answer_stream_failure_before_first_delta_raises(
+    monkeypatch: pytest.MonkeyPatch, body: str, status: int
+) -> None:
+    _mock_stream_client(monkeypatch, body, status)
+    with pytest.raises(AiServiceError):
+        ai_client.rag_answer_stream("휴학은요?")
